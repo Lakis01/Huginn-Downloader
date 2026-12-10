@@ -113,6 +113,7 @@ function renderHealth() {
   const missing = [];
   if (deps.yt_dlp === false) missing.push('yt-dlp');
   if (deps.ffmpeg === false) missing.push('FFmpeg');
+  if (deps.terminal === false) missing.push('terminal');
   if (missing.length) issues.push({ label: 'Missing tools', detail: `Not found: ${missing.join(', ')}` });
   const ytdlp = statusModel.ytdlp;
   if (ytdlp && ytdlp.outdated) issues.push({ label: 'Update yt-dlp', detail: 'A newer yt-dlp release is available' });

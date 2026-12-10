@@ -50,7 +50,7 @@ except ImportError:  # pragma: no cover - helper ships alongside the wrapper
         }
 
 
-_IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp", ".avif"}
+_IMAGE_SUFFIXES = (".jpg", ".jpeg", ".png", ".webp", ".avif", ".gif")
 _AUTH_ERROR_MARKERS = (
     "members-only",
     "members only",
@@ -381,11 +381,21 @@ def format_time(seconds):
     return f"{int(seconds // 60)}:{int(seconds % 60):02d}"
 
 
-def _info_sidecar_path(media_path):
+def _info_sidecar_path(media_path, sidecar_dir=None):
     media_path = Path(media_path)
-    stem_sidecar = media_path.with_suffix(".info.json")
-    if stem_sidecar.is_file():
-        return stem_sidecar
+    search_dirs = []
+    if sidecar_dir is not None:
+        search_dirs.append(Path(sidecar_dir))
+    search_dirs.append(media_path.parent)
+    for directory in search_dirs:
+        stem_sidecar = (directory / media_path.name).with_suffix(".info.json")
+        if stem_sidecar.is_file():
+            return stem_sidecar
+        appended_sidecar = directory / f"{media_path.name}.info.json"
+        if appended_sidecar.is_file():
+            return appended_sidecar
+    if sidecar_dir is not None:
+        return Path(sidecar_dir) / f"{media_path.name}.info.json"
     return Path(f"{media_path}.info.json")
 
 
@@ -404,28 +414,32 @@ def _iter_thumbnail_references(info):
                 yield value
 
 
-def _find_thumbnail(media_path, info):
-    """Find yt-dlp's image sidecar next to its post-move media filepath."""
+def _find_thumbnails_in_dir(media_path, info, directory) -> list[Path]:
     media_path = Path(media_path)
-    parent = media_path.parent
+    directory = Path(directory)
+    try:
+        resolved_dir = directory.resolve()
+    except OSError:
+        return []
+    info = info if isinstance(info, Mapping) else {}
     candidates = []
 
     def add_candidate(path):
         if "://" in os.fspath(path):
             return
         reference = Path(path).expanduser()
-        path = reference if reference.is_absolute() else parent / reference
+        candidate_path = reference if reference.is_absolute() else directory / reference
         try:
-            resolved = path.resolve()
+            resolved = candidate_path.resolve()
         except OSError:
             resolved = None
-        if resolved is not None and resolved.parent == parent:
+        if resolved is not None and resolved.parent == resolved_dir:
             candidates.append(resolved)
         # yt-dlp can record the pre-move directory in info JSON. Its basename
         # remains useful after the media and sidecars have moved together. Only
-        # consider sidecars in the media directory, never an arbitrary path
+        # consider sidecars in the target directory, never an arbitrary path
         # from downloaded info JSON.
-        candidates.append(parent / reference.name)
+        candidates.append(directory / reference.name)
 
     for reference in _iter_thumbnail_references(info):
         add_candidate(reference)
@@ -435,13 +449,15 @@ def _find_thumbnail(media_path, info):
         if isinstance(value, str) and value:
             original = Path(value)
             add_candidate(original)
-            for suffix in _IMAGE_SUFFIXES:
-                candidates.append(parent / f"{original.stem}{suffix}")
+            for orig_stem in (original.stem, original.name):
+                for suffix in _IMAGE_SUFFIXES:
+                    candidates.append(directory / f"{orig_stem}{suffix}")
 
     for stem in (media_path.stem, media_path.name):
         for suffix in _IMAGE_SUFFIXES:
-            candidates.append(parent / f"{stem}{suffix}")
+            candidates.append(directory / f"{stem}{suffix}")
 
+    matches = []
     seen = set()
     for candidate in candidates:
         key = os.path.normcase(os.path.abspath(candidate))
@@ -451,11 +467,38 @@ def _find_thumbnail(media_path, info):
         if candidate.suffix.lower() not in _IMAGE_SUFFIXES:
             continue
         try:
-            if candidate.resolve().parent == parent and candidate.is_file():
-                return candidate
+            if candidate.resolve().parent == resolved_dir and candidate.is_file():
+                matches.append(candidate)
         except OSError:
             continue
-    return None
+    return matches
+
+
+def _find_thumbnails(media_path, info, sidecar_dir=None) -> list[Path]:
+    """Find all yt-dlp image sidecars in sidecar_dir (preferred) or next to media_path."""
+    media_path = Path(media_path)
+    if sidecar_dir is not None:
+        sidecar_matches = _find_thumbnails_in_dir(media_path, info, sidecar_dir)
+        if sidecar_matches:
+            return sidecar_matches
+    return _find_thumbnails_in_dir(media_path, info, media_path.parent)
+
+
+def _find_thumbnail(media_path, info, sidecar_dir=None):
+    """Find yt-dlp's image sidecar in sidecar_dir or next to its post-move media filepath."""
+    matches = _find_thumbnails(media_path, info, sidecar_dir=sidecar_dir)
+    return matches[0] if matches else None
+
+
+def _unlink_sidecars(*paths):
+    """Best-effort removal of sidecar files with isolated OSError handling."""
+    for path in paths:
+        if not path:
+            continue
+        try:
+            Path(path).unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def _final_stem(meta, suffix=""):
@@ -683,6 +726,7 @@ def finalize_audio_download(
     *,
     refresh_auto_tag=False,
     quiet=False,
+    sidecar_dir=None,
 ) -> str:
     """Tag, name, and route a downloaded audio file before optional ReplayGain."""
     cfg = dict(config) if config is not None else load_config()
@@ -700,7 +744,7 @@ def finalize_audio_download(
         if not quiet:
             print("Skipping automatic tag extraction (auto_tag=false).")
         strip_language_tags(str(media_path))
-        info_path = _info_sidecar_path(media_path)
+        info_path = _info_sidecar_path(media_path, sidecar_dir=sidecar_dir)
         info = {}
         sidecar_duration = None
         if info_path.is_file():
@@ -712,26 +756,29 @@ def finalize_audio_download(
                 sidecar_duration = info.get("duration")
             except (OSError, json.JSONDecodeError, AttributeError):
                 pass
-        thumbnail_path = (
-            _find_thumbnail(media_path, info)
-            if auto_tag_enabled_at_start and embed_thumbnail and isinstance(info, dict)
-            else None
-        )
+        if auto_tag_enabled_at_start and embed_thumbnail and isinstance(info, dict):
+            thumbnail_paths = _find_thumbnails(
+                media_path, info, sidecar_dir=sidecar_dir
+            )
+        elif sidecar_dir is not None:
+            thumbnail_paths = _find_thumbnails_in_dir(
+                media_path, info, sidecar_dir
+            )
+        else:
+            thumbnail_paths = []
         duration = duration_seconds if duration_seconds is not None else sidecar_duration
         long_dir = _long_audio_target_dir(cfg, duration)
         final_path = media_path
         if long_dir is not None and media_path.parent.resolve() != long_dir.resolve():
             with _COMMIT_LOCK:
                 final_path = _move_collision_safe(media_path, long_dir / media_path.name)
-        info_path.unlink(missing_ok=True)
-        if thumbnail_path:
-            thumbnail_path.unlink(missing_ok=True)
+        _unlink_sidecars(info_path, *thumbnail_paths)
         if do_rsgain:
             if not quiet:
                 print("ReplayGain normalization (rsgain: analyzing -> applying)...")
             _run_rsgain(str(final_path), quiet=quiet) if quiet else _run_rsgain(str(final_path))
         return str(final_path)
-    info_path = _info_sidecar_path(media_path)
+    info_path = _info_sidecar_path(media_path, sidecar_dir=sidecar_dir)
     try:
         with info_path.open("r", encoding="utf-8") as sidecar:
             info = json.load(sidecar)
@@ -751,7 +798,12 @@ def finalize_audio_download(
             )
         else:
             print("\n\033[1;34mStandard track detected.\033[0m\n")
-    thumbnail_path = _find_thumbnail(media_path, info) if embed_thumbnail else None
+    thumbnail_paths = (
+        _find_thumbnails(media_path, info, sidecar_dir=sidecar_dir)
+        if embed_thumbnail
+        else []
+    )
+    thumbnail_path = thumbnail_paths[0] if thumbnail_paths else None
 
     if not _has_usable_tag_metadata(meta, thumbnail_path):
         long_dir = _long_audio_target_dir(cfg, duration)
@@ -759,9 +811,7 @@ def finalize_audio_download(
         if long_dir is not None and media_path.parent.resolve() != long_dir.resolve():
             with _COMMIT_LOCK:
                 final_path = _move_collision_safe(media_path, long_dir / media_path.name)
-        info_path.unlink(missing_ok=True)
-        if thumbnail_path:
-            thumbnail_path.unlink(missing_ok=True)
+        _unlink_sidecars(info_path, *thumbnail_paths)
         if do_rsgain:
             if not quiet:
                 print("ReplayGain normalization (rsgain: analyzing -> applying)...")
@@ -792,6 +842,11 @@ def finalize_audio_download(
                 str(temp_path), meta, str(thumbnail_path) if thumbnail_path else None,
                 prefer_webp=prefer_webp,
             )
+        except (ImportError, ModuleNotFoundError) as error:
+            raise _YtDlpError(
+                f"Automatic audio tagging requires mutagen and Pillow ({error}). "
+                "Install python3-mutagen and python3-pil (or run scripts/install-apt-deps.sh)."
+            ) from None
         except ValueError as error:
             if "Unsupported audio container" not in str(error):
                 raise
@@ -800,9 +855,7 @@ def finalize_audio_download(
         temp_path.unlink(missing_ok=True)
         raise
 
-    info_path.unlink(missing_ok=True)
-    if thumbnail_path:
-        thumbnail_path.unlink(missing_ok=True)
+    _unlink_sidecars(info_path, *thumbnail_paths)
     if do_rsgain:
         if not quiet:
             print("ReplayGain normalization (rsgain: analyzing -> applying)...")
@@ -814,15 +867,21 @@ def _audio_output_template(meta, suffix=""):
     return f"{_final_stem(meta, suffix)}.%(ext)s"
 
 
-def _move_audio_sidecar(source_path, target_path):
+def _move_audio_sidecar(source_path, target_path, sidecar_dir=None):
     """Move yt-dlp's info JSON when a post-download encode changes the suffix."""
     source_path = Path(source_path)
     target_path = Path(target_path)
     with _COMMIT_LOCK:
-        source_info = _info_sidecar_path(source_path)
+        source_info = _info_sidecar_path(source_path, sidecar_dir=sidecar_dir)
         if not source_info.is_file():
             return
-        target_info = target_path.with_suffix(".info.json")
+        if (
+            sidecar_dir is not None
+            and source_info.resolve().parent == Path(sidecar_dir).resolve()
+        ):
+            target_info = (Path(sidecar_dir) / target_path.name).with_suffix(".info.json")
+        else:
+            target_info = target_path.with_suffix(".info.json")
         if source_info.resolve() == target_info.resolve():
             return
         if target_info.exists():
@@ -1545,12 +1604,17 @@ def download_audio(
     print(f"[1/2] Downloading audio from {url}...")
     print_path = _new_print_to_file()
     duration_path = _new_print_to_file()
+    sidecar_dir = tempfile.mkdtemp(prefix="huginn-sidecars-")
     try:
-        extras = []
+        extras = ["--no-write-playlist-metafiles"]
         if is_youtube_url(url):
             extras.extend(["--ies", "youtube,youtube:tab"])
         if effective_dir is not None:
             extras.extend(["-P", effective_dir])
+        extras.extend([
+            "-P", f"infojson:{sidecar_dir}",
+            "-P", f"thumbnail:{sidecar_dir}",
+        ])
         if auto_tag or cfg.get("long_audio_enabled", False):
             extras.append("--write-info-json")
         if auto_tag:
@@ -1584,11 +1648,22 @@ def download_audio(
             "--print-to-file", "after_move:duration", duration_path,
             "--", url,
         ]
-        _run_with_auth_retry(command)
-        filepaths = _read_all_print_to_file(print_path)
+        download_error = None
+        try:
+            _run_with_auth_retry(command)
+        except _YtDlpError as error:
+            download_error = error
+        try:
+            filepaths = _read_all_print_to_file(print_path)
+        except _YtDlpError:
+            if download_error is not None:
+                raise download_error from None
+            raise
         durations = _read_all_durations_print_to_file(duration_path)
         total_tracks = len(filepaths)
         if total_tracks == 0:
+            if download_error is not None:
+                raise download_error from None
             return None
 
         def _prepare_audio_file(filepath, local_cfg):
@@ -1609,19 +1684,30 @@ def download_audio(
             return _ensure_audio_properties(filepath, local_cfg)
 
         if total_tracks == 1:
-            filepath = filepaths[0]
-            original_filepath = filepath
-            filepath = _prepare_audio_file(filepath, cfg)
-            if Path(filepath) != Path(original_filepath):
-                _move_audio_sidecar(original_filepath, filepath)
-            duration = durations[0] if durations else None
-            return finalize_audio_download(
-                filepath,
-                "",
-                cfg,
-                duration,
-                refresh_auto_tag=config_was_live,
-            )
+            try:
+                filepath = filepaths[0]
+                original_filepath = filepath
+                filepath = _prepare_audio_file(filepath, cfg)
+                if Path(filepath) != Path(original_filepath):
+                    _move_audio_sidecar(
+                        original_filepath, filepath, sidecar_dir=sidecar_dir
+                    )
+                duration = durations[0] if durations else None
+                result = finalize_audio_download(
+                    filepath,
+                    "",
+                    cfg,
+                    duration,
+                    refresh_auto_tag=config_was_live,
+                    sidecar_dir=sidecar_dir,
+                )
+            except Exception:
+                if download_error is not None:
+                    raise download_error from None
+                raise
+            if download_error is not None:
+                raise download_error from None
+            return result
 
         if config_was_live:
             _refresh_auto_tag_before_finalize(cfg, cfg.get("auto_tag", True))
@@ -1633,7 +1719,9 @@ def download_audio(
             local_cfg = dict(cfg)
             filepath = _prepare_audio_file(filepath, local_cfg)
             if Path(filepath) != Path(original_filepath):
-                _move_audio_sidecar(original_filepath, filepath)
+                _move_audio_sidecar(
+                    original_filepath, filepath, sidecar_dir=sidecar_dir
+                )
             duration = durations[index] if index < len(durations) else None
             try:
                 final_p = finalize_audio_download(
@@ -1643,6 +1731,7 @@ def download_audio(
                     duration,
                     refresh_auto_tag=False,
                     quiet=True,
+                    sidecar_dir=sidecar_dir,
                 )
             except TypeError:
                 final_p = finalize_audio_download(
@@ -1656,6 +1745,7 @@ def download_audio(
 
         completed = 0
         prev_bar_len = 0
+        first_error = None
         is_tty = bool(getattr(sys.stdout, "isatty", lambda: False)())
         print(
             f"[2/2] Post-processing {total_tracks} tracks using {workers} "
@@ -1668,7 +1758,13 @@ def download_audio(
                 for idx, path in enumerate(filepaths)
             ]
             for future in concurrent.futures.as_completed(futures):
-                idx, final_p, orig_path = future.result()
+                try:
+                    idx, final_p, orig_path = future.result()
+                except Exception as error:
+                    if first_error is None:
+                        first_error = error
+                    completed += 1
+                    continue
                 ordered_results[idx] = final_p
                 completed += 1
                 track_label = Path(final_p or orig_path).name
@@ -1682,10 +1778,15 @@ def download_audio(
                 prev_bar_len = len(bar_text)
                 end_char = "\r" if (is_tty and completed < total_tracks) else "\n"
                 print(bar_text + (" " * pad), end=end_char, flush=True)
+        if download_error is not None:
+            raise download_error from None
+        if first_error is not None:
+            raise first_error
         return ordered_results[-1]
     finally:
         _remove_temp_file(print_path)
         _remove_temp_file(duration_path)
+        shutil.rmtree(sidecar_dir, ignore_errors=True)
 
 
 def _video_format_args(config: Mapping[str, Any] | None = None) -> list[str]:
@@ -1725,53 +1826,63 @@ def download_video(
     cfg = dict(config) if config is not None else load_config()
     effective_dir = effective_video_download_dir(cfg)
     print("[1/2] Downloading video & audio streams...")
-    extras = []
-    if is_youtube_url(url):
-        extras.extend(["--ies", "youtube,youtube:tab"])
-    if effective_dir is not None:
-        extras.extend(["-P", effective_dir])
-    playlist_args = []
-    if playlist is False:
-        playlist_args.append("--no-playlist")
-    elif playlist is True or playlist_items:
-        playlist_args.append("--yes-playlist")
-        if playlist_items:
-            playlist_args.extend(["--playlist-items", str(playlist_items)])
-    is_batch_video = (
-        playlist is True
-        or bool(playlist_items)
-        or (playlist is None and is_playlist_url(url))
-    )
-    progress_args = (
-        ["--progress", "--progress-template", _BATCH_PROGRESS_TEMPLATE]
-        if is_batch_video
-        else ["--progress"]
-    )
-    format_args = ["-f", format_selector] if format_selector else _video_format_args(cfg)
-    container = video_container if video_container in {"mkv", "mp4", "webm"} else "mkv"
-    if container == "mp4":
-        thumb_args = ["--embed-thumbnail", "--convert-thumbnails", "jpg"]
-    elif container == "webm":
-        thumb_args = []
-    else:
-        thumb_args = ["--embed-thumbnail", "--convert-thumbnails", "webp"]
-    command = [
-        "yt-dlp",
-        *extras,
-        *format_args,
-        "--merge-output-format", container,
-        *thumb_args,
-        "--embed-metadata",
-        *_yt_dlp_output_args(cfg),
-        *playlist_args,
-        *progress_args,
-        "--print",
-        f"post_process:[Stage] Merging video + audio into {container.upper()} & embedding thumbnail/metadata...",
-        "-o", "%(title)s.%(ext)s",
-        "--", url,
-    ]
-    _run_with_auth_retry(command)
-    print("[2/2] Video download complete.")
+    sidecar_dir = tempfile.mkdtemp(prefix="huginn-sidecars-")
+    try:
+        extras = ["--no-write-playlist-metafiles"]
+        if is_youtube_url(url):
+            extras.extend(["--ies", "youtube,youtube:tab"])
+        if effective_dir is not None:
+            extras.extend(["-P", effective_dir])
+        extras.extend([
+            "-P", f"infojson:{sidecar_dir}",
+            "-P", f"thumbnail:{sidecar_dir}",
+        ])
+        playlist_args = []
+        if playlist is False or (
+            playlist is None and not playlist_items and not is_playlist_url(url)
+        ):
+            playlist_args.append("--no-playlist")
+        elif playlist is True or playlist_items:
+            playlist_args.append("--yes-playlist")
+            if playlist_items:
+                playlist_args.extend(["--playlist-items", str(playlist_items)])
+        is_batch_video = (
+            playlist is True
+            or bool(playlist_items)
+            or (playlist is None and is_playlist_url(url))
+        )
+        progress_args = (
+            ["--progress", "--progress-template", _BATCH_PROGRESS_TEMPLATE]
+            if is_batch_video
+            else ["--progress"]
+        )
+        format_args = ["-f", format_selector] if format_selector else _video_format_args(cfg)
+        container = video_container if video_container in {"mkv", "mp4", "webm"} else "mkv"
+        if container == "mp4":
+            thumb_args = ["--embed-thumbnail", "--convert-thumbnails", "jpg"]
+        elif container == "webm":
+            thumb_args = []
+        else:
+            thumb_args = ["--embed-thumbnail", "--convert-thumbnails", "webp"]
+        command = [
+            "yt-dlp",
+            *extras,
+            *format_args,
+            "--merge-output-format", container,
+            *thumb_args,
+            "--embed-metadata",
+            *_yt_dlp_output_args(cfg),
+            *playlist_args,
+            *progress_args,
+            "--print",
+            f"post_process:[Stage] Merging video + audio into {container.upper()} & embedding thumbnail/metadata...",
+            "-o", "%(title)s.%(ext)s",
+            "--", url,
+        ]
+        _run_with_auth_retry(command)
+        print("[2/2] Video download complete.")
+    finally:
+        shutil.rmtree(sidecar_dir, ignore_errors=True)
 
 
 def interactive_cut(url, config=None):
@@ -1849,12 +1960,13 @@ def interactive_cut(url, config=None):
         delete=False, encoding="utf-8",
     )
     temp_info_path = info_handle.name
+    sidecar_dir = tempfile.mkdtemp(prefix="huginn-sidecars-")
     try:
         json.dump(info, info_handle)
         info_handle.close()
         print_path = _new_print_to_file()
         try:
-            extras = []
+            extras = ["--no-write-playlist-metafiles"]
             if use_browser_cookies:
                 extras.extend(["--cookies-from-browser", "firefox"])
             if is_youtube_url(url):
@@ -1862,6 +1974,10 @@ def interactive_cut(url, config=None):
             effective_dir = effective_download_dir(cfg)
             if effective_dir is not None:
                 extras.extend(["-P", effective_dir])
+            extras.extend([
+                "-P", f"infojson:{sidecar_dir}",
+                "-P", f"thumbnail:{sidecar_dir}",
+            ])
             embed_thumbnail = cfg.get("embed_thumbnail", True)
             thumbnail_jpg = cfg.get("thumbnail_jpg", False)
             if auto_tag or cfg.get("long_audio_enabled", False):
@@ -1917,18 +2033,22 @@ def interactive_cut(url, config=None):
             else:
                 filepath = _ensure_audio_properties(filepath, cfg)
             if Path(filepath) != Path(original_filepath):
-                _move_audio_sidecar(original_filepath, filepath)
+                _move_audio_sidecar(
+                    original_filepath, filepath, sidecar_dir=sidecar_dir
+                )
             return finalize_audio_download(
                 filepath,
                 filename_suffix,
                 cfg,
                 end_sec - start_sec,
                 refresh_auto_tag=config_was_live,
+                sidecar_dir=sidecar_dir,
             )
         finally:
             _remove_temp_file(print_path)
     finally:
         _remove_temp_file(temp_info_path)
+        shutil.rmtree(sidecar_dir, ignore_errors=True)
 
 
 def _print_update_hint(status):

@@ -2266,7 +2266,14 @@ class WrapperTests(unittest.TestCase):
 
         command = run.call_args.args[0]
         self.assertNotIn("--ies", command)
-        self.assertNotIn("-P", command)
+        p_values = [
+            command[idx + 1]
+            for idx, arg in enumerate(command[:-1])
+            if arg == "-P"
+        ]
+        self.assertEqual(len(p_values), 2)
+        self.assertTrue(p_values[0].startswith("infojson:"))
+        self.assertTrue(p_values[1].startswith("thumbnail:"))
         self.assertEqual(command[-2:], ["--", "https://vimeo.com/12345"])
         self.assertEqual(run.call_count, 1)
 
@@ -3789,4 +3796,377 @@ class V24AudioPipelineTests(unittest.TestCase):
         self.assertEqual(pick_video_id({"video_quality": "1080", "video_codec": "vp9"}), "248")
         # Explicit H.264 at 1080p prefers 137.
         self.assertEqual(pick_video_id({"video_quality": "1080", "video_codec": "h264"}), "137")
+
+    def test_sidecar_dir_and_no_write_playlist_metafiles_across_audio_cut_and_video(self):
+        wrapper = _load_wrapper(self)
+        with tempfile.TemporaryDirectory() as tmp:
+            media_audio = Path(tmp) / "Track.webm"
+            captured_audio_dirs = []
+
+            def fake_audio_run(command, **_kwargs):
+                self.assertIn("--no-write-playlist-metafiles", command)
+                p_vals = [
+                    command[idx + 1]
+                    for idx, arg in enumerate(command[:-1])
+                    if arg == "-P"
+                ]
+                info_p = next(v for v in p_vals if v.startswith("infojson:"))
+                thumb_p = next(v for v in p_vals if v.startswith("thumbnail:"))
+                sdir = Path(info_p.split(":", 1)[1])
+                self.assertEqual(sdir, Path(thumb_p.split(":", 1)[1]))
+                self.assertTrue(sdir.is_dir())
+                captured_audio_dirs.append(sdir)
+                media_audio.write_bytes(b"webm-audio")
+                (sdir / "Track.webm.info.json").write_text(
+                    json.dumps({"title": "Song", "channel": "Artist", "duration": 60}),
+                    encoding="utf-8",
+                )
+                (sdir / "Track.webp").write_bytes(b"webp-cover")
+                for idx, val in enumerate(command[:-2]):
+                    if val == "--print-to-file" and command[idx + 1] == "after_move:filepath":
+                        Path(command[idx + 2]).write_text(f"{media_audio}\n", encoding="utf-8")
+                return SimpleNamespace(stdout="", returncode=0)
+
+            used_thumbs = []
+            with mock.patch.object(
+                wrapper,
+                "tag_audio_file",
+                side_effect=lambda _p, _m, thumb=None, **_kw: used_thumbs.append(thumb),
+            ), mock.patch.object(wrapper.subprocess, "run", side_effect=fake_audio_run):
+                # Use mono so _ensure_audio_properties converts .webm -> .opus and exercises _move_audio_sidecar(..., sidecar_dir=...)
+                real_ensure = wrapper._ensure_audio_properties
+                with mock.patch.object(
+                    wrapper,
+                    "_ensure_audio_properties",
+                    side_effect=lambda p, *_a, **_k: (
+                        Path(p).with_suffix(".opus").write_bytes(b"opus"),
+                        Path(p).unlink(),
+                        Path(p).with_suffix(".opus"),
+                    )[2],
+                ):
+                    final_audio = wrapper.download_audio(
+                        "https://www.youtube.com/watch?v=a1",
+                        {"download_dir": tmp, "auto_tag": True, "rsgain": False, "channel_mode": "mono"},
+                    )
+                    del real_ensure
+
+            self.assertEqual(Path(final_audio), Path(tmp) / "Artist - Song.opus")
+            self.assertEqual(len(captured_audio_dirs), 1)
+            self.assertEqual(used_thumbs, [str(captured_audio_dirs[0] / "Track.webp")])
+            self.assertFalse(captured_audio_dirs[0].exists())
+
+            # Failure in download_audio still deletes sidecar_dir
+            failed_audio_dirs = []
+
+            def fail_audio_run(command, **_kwargs):
+                p_vals = [
+                    command[idx + 1]
+                    for idx, arg in enumerate(command[:-1])
+                    if arg == "-P"
+                ]
+                sdir = Path(next(v for v in p_vals if v.startswith("infojson:")).split(":", 1)[1])
+                (sdir / "orphan.info.json").write_text("{}", encoding="utf-8")
+                failed_audio_dirs.append(sdir)
+                raise subprocess.CalledProcessError(1, command, stderr="ERROR: network failure")
+
+            with mock.patch.object(wrapper.subprocess, "run", side_effect=fail_audio_run):
+                with self.assertRaises(wrapper._YtDlpError):
+                    wrapper.download_audio(
+                        "https://www.youtube.com/watch?v=fail",
+                        {"download_dir": tmp, "auto_tag": True, "rsgain": False},
+                    )
+            self.assertEqual(len(failed_audio_dirs), 1)
+            self.assertFalse(failed_audio_dirs[0].exists())
+
+            # interactive_cut passes --no-write-playlist-metafiles and sidecar_dir, and cleans up on success and failure
+            cut_media = Path(tmp) / "CutTrack.opus"
+            captured_cut_dirs = []
+
+            def fake_cut_run(command, **_kwargs):
+                if "--download-sections" in command:
+                    self.assertIn("--no-write-playlist-metafiles", command)
+                    p_vals = [
+                        command[idx + 1]
+                        for idx, arg in enumerate(command[:-1])
+                        if arg == "-P"
+                    ]
+                    sdir = Path(next(v for v in p_vals if v.startswith("infojson:")).split(":", 1)[1])
+                    self.assertTrue(sdir.is_dir())
+                    captured_cut_dirs.append(sdir)
+                    cut_media.write_bytes(b"cut-audio")
+                    (sdir / "CutTrack.info.json").write_text(
+                        json.dumps({"title": "CutSong", "channel": "Artist", "duration": 60}),
+                        encoding="utf-8",
+                    )
+                    (sdir / "CutTrack.jpg").write_bytes(b"cut-thumb")
+                    print_idx = command.index("--print-to-file")
+                    Path(command[print_idx + 2]).write_text(f"{cut_media}\n", encoding="utf-8")
+                return SimpleNamespace(stdout="", returncode=0)
+
+            with mock.patch.object(
+                wrapper,
+                "_fetch_info_with_access",
+                return_value=({"title": "CutSong", "channel": "Artist", "duration": 60}, False),
+            ), mock.patch("builtins.input", side_effect=["0:10", "0:30", "128", "audio"]), \
+                 mock.patch.object(wrapper, "_ensure_audio_properties", side_effect=lambda p, *_a, **_k: p), \
+                 mock.patch.object(wrapper, "tag_audio_file"), \
+                 mock.patch.object(wrapper.subprocess, "run", side_effect=fake_cut_run):
+                wrapper.interactive_cut(
+                    "https://www.youtube.com/watch?v=cut1",
+                    {"download_dir": tmp, "auto_tag": True, "rsgain": False, "channel_mode": "stereo"},
+                )
+
+            self.assertEqual(len(captured_cut_dirs), 1)
+            self.assertFalse(captured_cut_dirs[0].exists())
+
+            failed_cut_dirs = []
+
+            def fail_cut_run(command, **_kwargs):
+                p_vals = [
+                    command[idx + 1]
+                    for idx, arg in enumerate(command[:-1])
+                    if arg == "-P"
+                ]
+                sdir = Path(next(v for v in p_vals if v.startswith("infojson:")).split(":", 1)[1])
+                failed_cut_dirs.append(sdir)
+                raise subprocess.CalledProcessError(1, command, stderr="ERROR: Postprocessing: ffmpeg failed")
+
+            with mock.patch.object(
+                wrapper,
+                "_fetch_info_with_access",
+                return_value=({"title": "CutSong", "channel": "Artist", "duration": 60}, False),
+            ), mock.patch("builtins.input", side_effect=["0:10", "0:30", "128", "audio"]), \
+                 mock.patch.object(wrapper.subprocess, "run", side_effect=fail_cut_run):
+                with self.assertRaises(wrapper._YtDlpError):
+                    wrapper.interactive_cut(
+                        "https://www.youtube.com/watch?v=cutfail",
+                        {"download_dir": tmp, "auto_tag": True, "rsgain": False, "channel_mode": "stereo"},
+                    )
+            self.assertEqual(len(failed_cut_dirs), 1)
+            self.assertFalse(failed_cut_dirs[0].exists())
+
+            # download_video passes --no-write-playlist-metafiles and sidecar_dir, and cleans up on success and failure
+            captured_video_dirs = []
+
+            def fake_video_run(command, **_kwargs):
+                self.assertIn("--no-write-playlist-metafiles", command)
+                p_vals = [
+                    command[idx + 1]
+                    for idx, arg in enumerate(command[:-1])
+                    if arg == "-P"
+                ]
+                info_p = next(v for v in p_vals if v.startswith("infojson:"))
+                thumb_p = next(v for v in p_vals if v.startswith("thumbnail:"))
+                sdir = Path(info_p.split(":", 1)[1])
+                self.assertEqual(sdir, Path(thumb_p.split(":", 1)[1]))
+                self.assertTrue(sdir.is_dir())
+                (sdir / "video_leftover.webp").write_bytes(b"leftover")
+                captured_video_dirs.append(sdir)
+                if "fail-video" in command[-1]:
+                    raise subprocess.CalledProcessError(1, command, stderr="ERROR: video failed")
+                return SimpleNamespace(stdout="", returncode=0)
+
+            with mock.patch.object(wrapper.subprocess, "run", side_effect=fake_video_run):
+                wrapper.download_video(
+                    "https://www.youtube.com/watch?v=ok-video",
+                    {"video_download_dir": tmp},
+                )
+                with self.assertRaises(wrapper._YtDlpError):
+                    wrapper.download_video(
+                        "https://www.youtube.com/watch?v=fail-video",
+                        {"video_download_dir": tmp},
+                    )
+
+            self.assertEqual(len(captured_video_dirs), 2)
+            self.assertFalse(captured_video_dirs[0].exists())
+            self.assertFalse(captured_video_dirs[1].exists())
+
+    def test_multi_thumbnail_cleanup_and_isolated_unlink_oserror(self):
+        wrapper = _load_wrapper(self)
+        with tempfile.TemporaryDirectory() as tmp:
+            media = Path(tmp) / "Track.opus"
+            media.write_bytes(b"audio")
+            sidecar_dir = Path(tmp) / "sidecars"
+            sidecar_dir.mkdir()
+            info_path = sidecar_dir / "Track.info.json"
+            info_path.write_text(
+                json.dumps({"title": "Track", "channel": "Artist", "duration": 90}),
+                encoding="utf-8",
+            )
+            thumb_webp = sidecar_dir / "Track.webp"
+            thumb_jpg = sidecar_dir / "Track.jpg"
+            thumb_gif = sidecar_dir / "Track.gif"
+            for t in (thumb_webp, thumb_jpg, thumb_gif):
+                t.write_bytes(b"image")
+
+            found = wrapper._find_thumbnails(media, {"title": "Track"}, sidecar_dir=sidecar_dir)
+            self.assertEqual(set(found), {thumb_webp, thumb_jpg, thumb_gif})
+            self.assertEqual(
+                wrapper._find_thumbnail(media, {"title": "Track"}, sidecar_dir=sidecar_dir),
+                found[0],
+            )
+
+            # Verify isolated OSError in _unlink_sidecars does not skip remaining paths
+            real_unlink = Path.unlink
+
+            def flaky_unlink(path_obj, *args, **kwargs):
+                if path_obj == thumb_jpg:
+                    raise OSError(errno.EACCES, "permission denied")
+                return real_unlink(path_obj, *args, **kwargs)
+
+            with mock.patch.object(Path, "unlink", autospec=True, side_effect=flaky_unlink):
+                with mock.patch.object(wrapper, "tag_audio_file"):
+                    result = wrapper.finalize_audio_download(
+                        media,
+                        config={"auto_tag": True, "rsgain": False, "embed_thumbnail": True},
+                        sidecar_dir=sidecar_dir,
+                    )
+
+            self.assertEqual(Path(result), Path(tmp) / "Artist - Track.opus")
+            self.assertFalse(info_path.exists())
+            self.assertFalse(thumb_webp.exists())
+            self.assertFalse(thumb_gif.exists())
+            self.assertTrue(thumb_jpg.exists())
+
+            # Also verify auto_tag=False cleans up thumbnails in sidecar_dir without touching media_path.parent
+            media2 = Path(tmp) / "Untagged.opus"
+            media2.write_bytes(b"audio2")
+            user_cover = Path(tmp) / "Untagged.jpg"
+            user_cover.write_bytes(b"user-keep")
+            sidecar_thumb = sidecar_dir / "Untagged.webp"
+            sidecar_thumb.write_bytes(b"temp-thumb")
+            with mock.patch.object(wrapper, "strip_language_tags"):
+                wrapper.finalize_audio_download(
+                    media2,
+                    config={"auto_tag": False, "rsgain": False, "embed_thumbnail": True},
+                    sidecar_dir=sidecar_dir,
+                )
+            self.assertFalse(sidecar_thumb.exists())
+            self.assertTrue(user_cover.exists())
+
+    def test_download_audio_partial_playlist_failure_finalizes_completed_tracks_and_collects_all_futures(self):
+        wrapper = _load_wrapper(self)
+        with tempfile.TemporaryDirectory() as tmp:
+            t1 = Path(tmp) / "raw1.opus"
+            t2 = Path(tmp) / "raw2.opus"
+
+            def fake_partial_playlist_run(command, **_kwargs):
+                p_vals = [
+                    command[idx + 1]
+                    for idx, arg in enumerate(command[:-1])
+                    if arg == "-P"
+                ]
+                sdir = Path(next(v for v in p_vals if v.startswith("infojson:")).split(":", 1)[1])
+                t1.write_bytes(b"audio1")
+                t2.write_bytes(b"audio2")
+                (sdir / "raw1.info.json").write_text(
+                    json.dumps({"title": "First", "channel": "Artist A", "duration": 100}),
+                    encoding="utf-8",
+                )
+                (sdir / "raw2.info.json").write_text(
+                    json.dumps({"title": "Second", "channel": "Artist B", "duration": 120}),
+                    encoding="utf-8",
+                )
+                for idx, val in enumerate(command[:-2]):
+                    if val == "--print-to-file" and command[idx + 1] == "after_move:filepath":
+                        Path(command[idx + 2]).write_text(f"{t1}\n{t2}\n", encoding="utf-8")
+                    if val == "--print-to-file" and command[idx + 1] == "after_move:duration":
+                        Path(command[idx + 2]).write_text("100\n120\n", encoding="utf-8")
+                raise subprocess.CalledProcessError(
+                    1, command, stderr="ERROR: Track 3 is unavailable"
+                )
+
+            with mock.patch.object(wrapper, "_ensure_audio_properties", side_effect=lambda p, *_a, **_k: p), \
+                 mock.patch.object(wrapper, "tag_audio_file"), \
+                 mock.patch.object(wrapper.subprocess, "run", side_effect=fake_partial_playlist_run), \
+                 mock.patch("sys.stdout", new_callable=io.StringIO):
+                with self.assertRaisesRegex(wrapper._YtDlpError, "Track 3 is unavailable"):
+                    wrapper.download_audio(
+                        "https://www.youtube.com/playlist?list=PLpartial",
+                        {"download_dir": tmp, "auto_tag": True, "rsgain": False, "embed_thumbnail": False},
+                        playlist=True,
+                    )
+
+            self.assertTrue((Path(tmp) / "Artist A - First.opus").is_file())
+            self.assertTrue((Path(tmp) / "Artist B - Second.opus").is_file())
+            self.assertFalse(t1.exists())
+            self.assertFalse(t2.exists())
+
+            # Also verify ThreadPoolExecutor collects all futures even when one future fails
+            t3 = Path(tmp) / "raw3.opus"
+            t4 = Path(tmp) / "raw4.opus"
+            t3.write_bytes(b"audio3")
+            t4.write_bytes(b"audio4")
+
+            def fake_ok_playlist_run(command, **_kwargs):
+                for idx, val in enumerate(command[:-2]):
+                    if val == "--print-to-file" and command[idx + 1] == "after_move:filepath":
+                        Path(command[idx + 2]).write_text(f"{t3}\n{t4}\n", encoding="utf-8")
+                return SimpleNamespace(stdout="", returncode=0)
+
+            finalized = []
+
+            def flaky_finalize(filepath, *_args, **_kwargs):
+                finalized.append(Path(filepath).name)
+                if Path(filepath) == t3:
+                    raise wrapper._YtDlpError("t3 finalize failed")
+                return str(filepath)
+
+            with mock.patch.object(wrapper, "_ensure_audio_properties", side_effect=lambda p, *_a, **_k: p), \
+                 mock.patch.object(wrapper, "finalize_audio_download", side_effect=flaky_finalize), \
+                 mock.patch.object(wrapper.subprocess, "run", side_effect=fake_ok_playlist_run), \
+                 mock.patch("sys.stdout", new_callable=io.StringIO):
+                with self.assertRaisesRegex(wrapper._YtDlpError, "t3 finalize failed"):
+                    wrapper.download_audio(
+                        "https://www.youtube.com/playlist?list=PLfutures",
+                        {"download_dir": tmp, "auto_tag": False, "rsgain": False, "postprocess_threads": 1},
+                        playlist=True,
+                    )
+
+            self.assertEqual(set(finalized), {"raw3.opus", "raw4.opus"})
+
+    def test_missing_mutagen_or_pillow_raises_clean_yt_dlp_error(self):
+        wrapper = _load_wrapper(self)
+        with tempfile.TemporaryDirectory() as tmp:
+            media = Path(tmp) / "track.opus"
+            self._write_sidecars(media, {"title": "Song", "channel": "Artist", "duration": 60})
+            for exc in (
+                ModuleNotFoundError("No module named 'mutagen'"),
+                ImportError("cannot import name 'Image' from 'PIL'"),
+            ):
+                with self.subTest(exc=type(exc).__name__):
+                    with mock.patch.object(wrapper, "tag_audio_file", side_effect=exc):
+                        with self.assertRaises(wrapper._YtDlpError) as ctx:
+                            wrapper.finalize_audio_download(
+                                str(media),
+                                config={"auto_tag": True, "rsgain": False, "embed_thumbnail": False},
+                            )
+                    msg = str(ctx.exception)
+                    self.assertIn("mutagen", msg)
+                    self.assertIn("Pillow", msg)
+                    self.assertIn("python3-mutagen", msg)
+                    self.assertIn("python3-pil", msg)
+                    self.assertIn("install-apt-deps.sh", msg)
+                    self.assertTrue(media.is_file())
+                    self.assertEqual(list(Path(tmp).glob(".*tagging*")), [])
+
+    def test_download_video_passes_no_playlist_for_watch_mix_urls_by_default(self):
+        wrapper = _load_wrapper(self)
+        commands = []
+        with mock.patch.object(wrapper, "effective_video_download_dir", return_value=None), \
+             mock.patch.object(wrapper, "_run_with_auth_retry", side_effect=lambda cmd: commands.append(cmd)):
+            wrapper.download_video(
+                "https://www.youtube.com/watch?v=abc123&list=RDabc123",
+                {"verbose_output": False},
+            )
+            wrapper.download_video(
+                "https://www.youtube.com/playlist?list=PLxyz987",
+                {"verbose_output": False},
+            )
+
+        self.assertIn("--no-playlist", commands[0])
+        self.assertNotIn("--yes-playlist", commands[0])
+        self.assertNotIn("--progress-template", commands[0])
+        self.assertNotIn("--no-playlist", commands[1])
+        self.assertIn("--progress-template", commands[1])
 

@@ -401,13 +401,41 @@ if [[ -f $SCRIPT_DIR/yt-dlp-wrapper.py ]]; then
 fi
 WRAPPER=${YT_DLP_WRAPPER:-$DEFAULT_WRAPPER}
 
+terminal_cmd=()
+build_terminal_command() {
+    local term=$1
+    terminal_cmd=()
+    case ${term##*/} in
+        konsole|tilix|alacritty|kitty|xterm|x-terminal-emulator|terminator|lxterminal|ghostty|foot)
+            terminal_cmd=("$term" -e "$WRAPPER" --wait-keypress ${PLAYLIST_ARGS[@]+"${PLAYLIST_ARGS[@]}"} ${WRAPPER_ARGS[@]+"${WRAPPER_ARGS[@]}"} "$MODE" "$URL")
+            ;;
+        xfce4-terminal)
+            terminal_cmd=("$term" -x "$WRAPPER" --wait-keypress ${PLAYLIST_ARGS[@]+"${PLAYLIST_ARGS[@]}"} ${WRAPPER_ARGS[@]+"${WRAPPER_ARGS[@]}"} "$MODE" "$URL")
+            ;;
+        ptyxis|kgx|gnome-terminal|mate-terminal)
+            terminal_cmd=("$term" -- "$WRAPPER" --wait-keypress ${PLAYLIST_ARGS[@]+"${PLAYLIST_ARGS[@]}"} ${WRAPPER_ARGS[@]+"${WRAPPER_ARGS[@]}"} "$MODE" "$URL")
+            ;;
+        wezterm)
+            terminal_cmd=("$term" start -- "$WRAPPER" --wait-keypress ${PLAYLIST_ARGS[@]+"${PLAYLIST_ARGS[@]}"} ${WRAPPER_ARGS[@]+"${WRAPPER_ARGS[@]}"} "$MODE" "$URL")
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
 terminal_name=${YTDL_TERMINAL:-}
-if [[ -z $terminal_name ]]; then
+explicit_terminal=0
+installed_terminals=()
+if [[ -n $terminal_name ]]; then
+    explicit_terminal=1
+else
     desktop=${XDG_CURRENT_DESKTOP:-${DESKTOP_SESSION:-}}
     desktop=${desktop,,}
     case $desktop in
         *kde*) preferred_terminals=(konsole) ;;
         *gnome*) preferred_terminals=(ptyxis kgx gnome-terminal) ;;
+        *cinnamon*) preferred_terminals=(gnome-terminal x-terminal-emulator xfce4-terminal mate-terminal xterm) ;;
         *xfce*) preferred_terminals=(xfce4-terminal) ;;
         *mate*) preferred_terminals=(mate-terminal) ;;
         *tilix*) preferred_terminals=(tilix) ;;
@@ -415,7 +443,8 @@ if [[ -z $terminal_name ]]; then
     esac
     all_terminals=(
         konsole ptyxis kgx gnome-terminal xfce4-terminal mate-terminal
-        tilix alacritty kitty xterm x-terminal-emulator
+        tilix alacritty kitty terminator lxterminal ghostty wezterm foot
+        xterm x-terminal-emulator
     )
     search_terminals=("${preferred_terminals[@]}")
     for terminal in "${all_terminals[@]}"; do
@@ -427,29 +456,64 @@ if [[ -z $terminal_name ]]; then
     done
     for terminal in "${search_terminals[@]}"; do
         if command -v "$terminal" >/dev/null 2>&1; then
-            terminal_name=$terminal
-            break
+            installed_terminals+=("$terminal")
         fi
     done
+    if (( ${#installed_terminals[@]} > 0 )); then
+        terminal_name=${installed_terminals[0]}
+    fi
 fi
 
 if [[ -z $terminal_name ]] || ! command -v "$terminal_name" >/dev/null 2>&1; then
+    notify-send -u critical 'Huginn Downloader' 'No supported terminal emulator was found.' >/dev/null 2>&1 || true
     printf 'No supported terminal emulator was found.\n' >&2
     exit 1
 fi
 
-case ${terminal_name##*/} in
-    konsole|tilix|alacritty|kitty|xterm|x-terminal-emulator)
-        exec "$terminal_name" -e "$WRAPPER" --wait-keypress ${PLAYLIST_ARGS[@]+"${PLAYLIST_ARGS[@]}"} ${WRAPPER_ARGS[@]+"${WRAPPER_ARGS[@]}"} "$MODE" "$URL"
-        ;;
-    xfce4-terminal)
-        exec "$terminal_name" -x "$WRAPPER" --wait-keypress ${PLAYLIST_ARGS[@]+"${PLAYLIST_ARGS[@]}"} ${WRAPPER_ARGS[@]+"${WRAPPER_ARGS[@]}"} "$MODE" "$URL"
-        ;;
-    ptyxis|kgx|gnome-terminal|mate-terminal)
-        exec "$terminal_name" -- "$WRAPPER" --wait-keypress ${PLAYLIST_ARGS[@]+"${PLAYLIST_ARGS[@]}"} ${WRAPPER_ARGS[@]+"${WRAPPER_ARGS[@]}"} "$MODE" "$URL"
-        ;;
-    *)
+# Explicit overrides and the single-candidate case keep the historical
+# direct-exec behaviour (zero overhead, exit status propagates verbatim).
+if (( explicit_terminal )) || (( ${#installed_terminals[@]} <= 1 )); then
+    if ! build_terminal_command "$terminal_name"; then
         printf 'Unsupported terminal emulator: %s\n' "$terminal_name" >&2
         exit 1
-        ;;
-esac
+    fi
+    exec "${terminal_cmd[@]}"
+fi
+
+# Multiple auto-selected candidates: try each synchronously. A candidate
+# that exits 0 (blocking terminal closed cleanly, or a fast D-Bus launcher
+# that handed off successfully) ends the script. Fall back to the next
+# candidate only on a launch-time failure: a D-Bus launcher exiting
+# non-zero, or any candidate exiting non-zero within <2s. A blocking
+# terminal that ran for >=2s and then failed is a failed *download*, not a
+# failed launch, so its exit status propagates without relaunching.
+last_status=0
+for ((index=0; index<${#installed_terminals[@]}; index++)); do
+    candidate=${installed_terminals[index]}
+    build_terminal_command "$candidate" || continue
+    start_seconds=$SECONDS
+    "${terminal_cmd[@]}"
+    status=$?
+    elapsed=$((SECONDS - start_seconds))
+    if (( status == 0 )); then
+        exit 0
+    fi
+    last_status=$status
+    if (( index == ${#installed_terminals[@]} - 1 )); then
+        break
+    fi
+    case ${candidate##*/} in
+        gnome-terminal|kgx|ptyxis)
+            continue
+            ;;
+    esac
+    if (( elapsed >= 2 )); then
+        exit "$status"
+    fi
+done
+
+notify-send -u critical 'Huginn Downloader' 'Failed to launch a terminal emulator for the download.' >/dev/null 2>&1 || true
+if (( last_status == 0 )); then
+    last_status=1
+fi
+exit "$last_status"

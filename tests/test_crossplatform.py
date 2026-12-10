@@ -172,18 +172,22 @@ class NativeHostLaunchTests(unittest.TestCase):
         self.host = load_script(self, "crossplatform_native_host", "bin/yt-dlp-native-host.py")
 
     def test_linux_launch_keeps_detached_shortcut_argv(self):
-        with mock.patch.dict(os.environ, {"YTDL_SHORTCUT": "/tmp/shortcut.sh"}):
-            with mock.patch.object(self.host, "_is_windows", return_value=False):
-                with mock.patch.object(self.host.sys, "platform", "linux"):
-                    with mock.patch.object(self.host.subprocess, "Popen") as popen:
-                        self.host._launch_download("audio", "https://youtube.com/watch?v=1")
-        popen.assert_called_once_with(
-            ["/tmp/shortcut.sh", "audio", "https://youtube.com/watch?v=1"],
-            start_new_session=True,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
+        with tempfile.TemporaryDirectory() as tmp:
+            shortcut = Path(tmp) / "shortcut.sh"
+            shortcut.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+            shortcut.chmod(0o755)
+            with mock.patch.dict(os.environ, {"YTDL_SHORTCUT": str(shortcut)}):
+                with mock.patch.object(self.host, "_is_windows", return_value=False):
+                    with mock.patch.object(self.host.sys, "platform", "linux"):
+                        with mock.patch.object(self.host.subprocess, "Popen") as popen:
+                            self.host._launch_download("audio", "https://youtube.com/watch?v=1")
+            popen.assert_called_once_with(
+                [str(shortcut), "audio", "https://youtube.com/watch?v=1"],
+                start_new_session=True,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
 
     @unittest.skipIf(os.name == "nt", "macOS launcher permissions require POSIX")
     def test_macos_launcher_is_private_quoted_and_opened_in_terminal(self):

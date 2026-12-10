@@ -116,11 +116,52 @@ def _is_allowed_url(value):
     return True
 
 
+_LINUX_TERMINALS = (
+    "konsole",
+    "ptyxis",
+    "kgx",
+    "gnome-terminal",
+    "xfce4-terminal",
+    "mate-terminal",
+    "tilix",
+    "alacritty",
+    "kitty",
+    "terminator",
+    "lxterminal",
+    "ghostty",
+    "wezterm",
+    "foot",
+    "xterm",
+    "x-terminal-emulator",
+)
+
+
+def _detect_linux_terminal():
+    """Return the resolved path of an installed Linux terminal, or None."""
+    explicit = os.environ.get("YTDL_TERMINAL", "")
+    if explicit:
+        resolved = shutil.which(explicit)
+        if resolved is not None:
+            return resolved
+    for name in _LINUX_TERMINALS:
+        resolved = shutil.which(name)
+        if resolved is not None:
+            return resolved
+    return None
+
+
 def _dependencies():
+    if sys.platform.startswith("linux"):
+        terminal_available = _detect_linux_terminal() is not None
+    else:
+        terminal_available = True
     return {
         "yt_dlp": shutil.which("yt-dlp") is not None,
         "ffmpeg": shutil.which("ffmpeg") is not None,
         "rsgain": shutil.which("rsgain") is not None,
+        "mutagen": importlib.util.find_spec("mutagen") is not None,
+        "pil": importlib.util.find_spec("PIL") is not None,
+        "terminal": terminal_available,
     }
 
 
@@ -282,6 +323,15 @@ def _launch_download(
                 "YTDL_SHORTCUT", str(Path(__file__).with_name("yt-dlp-shortcut.sh"))
             )
         )
+        if not shortcut.is_file() or not os.access(shortcut, os.X_OK):
+            raise OSError(
+                f"Launcher script not found or not executable: {shortcut}"
+            )
+        if "YTDL_SHORTCUT" not in os.environ and _detect_linux_terminal() is None:
+            raise OSError(
+                "No supported terminal emulator found "
+                "(install gnome-terminal, konsole, xfce4-terminal, or xterm)."
+            )
         subprocess.Popen(
             [str(shortcut), *extra_args, mode, chosen_url],
             start_new_session=True,

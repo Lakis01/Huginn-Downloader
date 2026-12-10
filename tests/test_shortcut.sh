@@ -97,7 +97,15 @@ assert_terminal_args() {
     local terminal=$1 separator=$2 mode=$3 url=$4 label=$5
     [[ -f "$CALL_ARGS" ]] || fail "$label (terminal was not launched)"
     mapfile -t args < "$CALL_ARGS"
-    if [[ $separator == '-e' || $separator == '-x' ]]; then
+    if [[ $terminal == wezterm ]]; then
+        assert_eq 'start' "${args[0]:-}" "$label: wezterm start subcommand"
+        assert_eq '--' "${args[1]:-}" "$label: terminal separator"
+        assert_eq "$SOURCE_WRAPPER" "${args[2]:-}" "$label: wrapper path"
+        assert_eq '--wait-keypress' "${args[3]:-}" "$label: wait-keypress option"
+        assert_eq "$mode" "${args[4]:-}" "$label: mode argument"
+        assert_eq "$url" "${args[5]:-}" "$label: URL argument"
+        assert_eq 6 "${#args[@]}" "$label: argument count"
+    elif [[ $separator == '-e' || $separator == '-x' ]]; then
         assert_eq "$separator" "${args[0]:-}" "$label: terminal separator"
         assert_eq "$SOURCE_WRAPPER" "${args[1]:-}" "$label: wrapper path"
         assert_eq '--wait-keypress' "${args[2]:-}" "$label: wait-keypress option"
@@ -180,7 +188,8 @@ pass 'launches arbitrary safe HTTP(S) sites without a hold flag'
 for terminal_spec in \
     'ptyxis --' 'kgx --' 'gnome-terminal --' 'xfce4-terminal -x' \
     'mate-terminal --' 'tilix -e' 'alacritty -e' 'kitty -e' \
-    'xterm -e' 'x-terminal-emulator -e'; do
+    'terminator -e' 'lxterminal -e' 'ghostty -e' 'wezterm start' \
+    'foot -e' 'xterm -e' 'x-terminal-emulator -e'; do
     terminal=${terminal_spec%% *}
     separator=${terminal_spec#* }
     add_terminal_stub "$terminal"
@@ -401,6 +410,39 @@ env -u WAYLAND_DISPLAY -u YTDL_TERMINAL \
 assert_eq gnome-terminal "$(<"$TMP/terminal-name")" 'GNOME terminal with xsel fallback'
 assert_terminal_args gnome-terminal -- audio 'https://soundcloud.com/example/track' 'X11 xsel fallback'
 pass 'uses xsel after xclip is unavailable'
+
+cinnamon_bin="$TMP/cinnamon-bin"
+make_x11_path "$cinnamon_bin" gnome-terminal
+make_x11_path "$cinnamon_bin" xterm
+rm -f "$CALL_ARGS" "$TMP/terminal-name"
+env -u WAYLAND_DISPLAY -u YTDL_TERMINAL \
+    PATH="$cinnamon_bin" HOME="$TMP/home" XDG_CURRENT_DESKTOP=X-Cinnamon \
+    CALL_ARGS="$CALL_ARGS" TMP="$TMP" \
+    "$SHORTCUT" audio 'https://example.com/cinnamon-preferred'
+assert_eq gnome-terminal "$(<"$TMP/terminal-name")" 'Cinnamon terminal selection'
+assert_terminal_args gnome-terminal -- audio 'https://example.com/cinnamon-preferred' 'Cinnamon gnome-terminal argv'
+pass 'X-Cinnamon prefers gnome-terminal'
+
+cinnamon_fallback_bin="$TMP/cinnamon-fallback-bin"
+make_x11_path "$cinnamon_fallback_bin" gnome-terminal
+make_x11_path "$cinnamon_fallback_bin" xterm
+cat > "$cinnamon_fallback_bin/gnome-terminal" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "${0##*/}" > "$TMP/terminal-name"
+printf '%s\n' "${0##*/}" > "$TMP/gnome-attempted"
+printf '%s\n' "$@" > "$CALL_ARGS"
+exit 1
+STUB
+chmod +x "$cinnamon_fallback_bin/gnome-terminal"
+rm -f "$CALL_ARGS" "$TMP/terminal-name" "$TMP/gnome-attempted"
+env -u WAYLAND_DISPLAY -u YTDL_TERMINAL \
+    PATH="$cinnamon_fallback_bin" HOME="$TMP/home" XDG_CURRENT_DESKTOP=X-Cinnamon \
+    CALL_ARGS="$CALL_ARGS" TMP="$TMP" \
+    "$SHORTCUT" audio 'https://example.com/cinnamon-fallback'
+assert_eq gnome-terminal "$(<"$TMP/gnome-attempted")" 'Cinnamon fallback attempted gnome-terminal first'
+assert_eq xterm "$(<"$TMP/terminal-name")" 'Cinnamon fallback switches to xterm after gnome-terminal failure'
+assert_terminal_args xterm -e audio 'https://example.com/cinnamon-fallback' 'Cinnamon xterm fallback argv'
+pass 'Cinnamon falls back to xterm when gnome-terminal fails to launch'
 
 for desktop in \
     "$ROOT/desktop/net.local.yt-dlp-shortcut.sh.desktop" \

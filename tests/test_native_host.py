@@ -22,6 +22,17 @@ else:
     HOST = None
 
 
+def _make_fake_shortcut():
+    fd, path = tempfile.mkstemp(prefix="fake-shortcut-")
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        stream.write("#!/bin/sh\nexit 0\n")
+    os.chmod(path, 0o755)
+    return path
+
+
+FAKE_SHORTCUT = _make_fake_shortcut()
+
+
 def frame(message):
     payload = json.dumps(message).encode("utf-8")
     return struct.pack("=I", len(payload)) + payload
@@ -107,7 +118,20 @@ class NativeHostTests(unittest.TestCase):
                 str(Path(tmp) / "Videos/Youtube Downloads"),
             )
             self.assertFalse(response["ytdlp_config_exists"])
-            self.assertEqual(response["deps"], {"yt_dlp": True, "ffmpeg": True, "rsgain": True})
+            self.assertEqual(
+                set(response["deps"]),
+                {"yt_dlp", "ffmpeg", "rsgain", "mutagen", "pil", "terminal"},
+            )
+            self.assertTrue(response["deps"]["yt_dlp"])
+            self.assertTrue(response["deps"]["ffmpeg"])
+            self.assertTrue(response["deps"]["rsgain"])
+            self.assertIsInstance(response["deps"]["mutagen"], bool)
+            self.assertIsInstance(response["deps"]["pil"], bool)
+            # The mocked which() above only resolves yt-dlp/ffmpeg/rsgain.
+            self.assertEqual(
+                response["deps"]["terminal"],
+                not sys.platform.startswith("linux"),
+            )
 
     def test_set_config_merges_partial_updates_and_persists_empty_dir_as_none(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
@@ -167,7 +191,7 @@ class NativeHostTests(unittest.TestCase):
                 "https://m.youtube.com/watch?v=yes",
             ],
         }
-        with mock.patch.dict(os.environ, {"YTDL_SHORTCUT": "/tmp/fake-shortcut"}), mock.patch.object(
+        with mock.patch.dict(os.environ, {"YTDL_SHORTCUT": FAKE_SHORTCUT}), mock.patch.object(
             HOST.subprocess, "Popen"
         ) as popen:
             responses = run_host([request])
@@ -184,7 +208,7 @@ class NativeHostTests(unittest.TestCase):
             ],
         )
         popen.assert_called_once_with(
-            ["/tmp/fake-shortcut", "cut", "https://soundcloud.com/example/track"],
+            [FAKE_SHORTCUT, "cut", "https://soundcloud.com/example/track"],
             start_new_session=True,
             stdin=HOST.subprocess.DEVNULL,
             stdout=HOST.subprocess.DEVNULL,
@@ -192,7 +216,7 @@ class NativeHostTests(unittest.TestCase):
         )
 
     def test_download_forwards_playlist_and_items_and_rejects_invalid_specs(self):
-        with mock.patch.dict(os.environ, {"YTDL_SHORTCUT": "/tmp/fake-shortcut"}), mock.patch.object(
+        with mock.patch.dict(os.environ, {"YTDL_SHORTCUT": FAKE_SHORTCUT}), mock.patch.object(
             HOST.subprocess, "Popen"
         ) as popen:
             responses = run_host(
@@ -239,7 +263,7 @@ class NativeHostTests(unittest.TestCase):
         self.assertEqual(
             popen.call_args_list[0].args[0],
             [
-                "/tmp/fake-shortcut",
+                FAKE_SHORTCUT,
                 "--playlist",
                 "--playlist-items",
                 "1-5,8",
@@ -250,7 +274,7 @@ class NativeHostTests(unittest.TestCase):
         self.assertEqual(
             popen.call_args_list[1].args[0],
             [
-                "/tmp/fake-shortcut",
+                FAKE_SHORTCUT,
                 "--no-playlist",
                 "video",
                 "https://www.youtube.com/watch?v=1&list=PL123",
@@ -258,7 +282,7 @@ class NativeHostTests(unittest.TestCase):
         )
 
     def test_download_accepts_safe_arbitrary_http_sites_and_rejects_invalid_mode(self):
-        with mock.patch.dict(os.environ, {"YTDL_SHORTCUT": "/tmp/fake-shortcut"}), mock.patch.object(
+        with mock.patch.dict(os.environ, {"YTDL_SHORTCUT": FAKE_SHORTCUT}), mock.patch.object(
             HOST.subprocess, "Popen"
         ):
             responses = run_host(
@@ -477,7 +501,7 @@ class NativeHostPresenceTests(unittest.TestCase):
         )
 
     def test_download_forwards_advanced_format_and_ffmpeg_conversion_options(self):
-        with mock.patch.dict(os.environ, {"YTDL_SHORTCUT": "/tmp/fake-shortcut"}), mock.patch.object(
+        with mock.patch.dict(os.environ, {"YTDL_SHORTCUT": FAKE_SHORTCUT}), mock.patch.object(
             HOST.subprocess, "Popen"
         ) as popen:
             responses = run_host([
@@ -515,7 +539,7 @@ class NativeHostPresenceTests(unittest.TestCase):
         self.assertEqual(
             popen.call_args_list[0].args[0],
             [
-                "/tmp/fake-shortcut",
+                FAKE_SHORTCUT,
                 "--format-selector", "bestaudio/best",
                 "--convert-format", "wav",
                 "--convert-sample-rate", "48000",
@@ -528,13 +552,96 @@ class NativeHostPresenceTests(unittest.TestCase):
         self.assertEqual(
             popen.call_args_list[1].args[0],
             [
-                "/tmp/fake-shortcut",
+                FAKE_SHORTCUT,
                 "--format-selector", "313+251/best",
                 "--video-container", "mp4",
                 "video",
                 "https://www.youtube.com/watch?v=x2",
             ],
         )
+
+    def test_dependencies_include_mutagen_pil_and_terminal(self):
+        with mock.patch.dict(os.environ, {"YTDL_TERMINAL": ""}), mock.patch.object(
+            HOST.shutil, "which", side_effect=lambda name: "/usr/bin/" + name
+        ), mock.patch.object(
+            HOST.importlib.util, "find_spec", return_value=object()
+        ):
+            deps_present = HOST._dependencies()
+        with mock.patch.dict(os.environ, {"YTDL_TERMINAL": ""}), mock.patch.object(
+            HOST.shutil, "which", return_value=None
+        ), mock.patch.object(HOST.importlib.util, "find_spec", return_value=None):
+            deps_missing = HOST._dependencies()
+
+        expected_keys = {"yt_dlp", "ffmpeg", "rsgain", "mutagen", "pil", "terminal"}
+        self.assertEqual(set(deps_present), expected_keys)
+        self.assertEqual(set(deps_missing), expected_keys)
+        self.assertTrue(deps_present["mutagen"])
+        self.assertTrue(deps_present["pil"])
+        self.assertTrue(deps_present["terminal"])
+        self.assertTrue(deps_present["yt_dlp"])
+        self.assertFalse(deps_missing["mutagen"])
+        self.assertFalse(deps_missing["pil"])
+        self.assertFalse(deps_missing["yt_dlp"])
+        if sys.platform.startswith("linux"):
+            self.assertFalse(deps_missing["terminal"])
+        else:
+            self.assertTrue(deps_missing["terminal"])
+
+    def test_download_fails_cleanly_when_shortcut_missing_or_not_executable(self):
+        request = {
+            "action": "download",
+            "mode": "audio",
+            "url": "https://example.com/track",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = str(Path(tmp) / "missing-shortcut")
+            not_executable = Path(tmp) / "not-executable-shortcut"
+            not_executable.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            not_executable.chmod(0o644)
+
+            with mock.patch.dict(os.environ, {"YTDL_SHORTCUT": missing}), mock.patch.object(
+                HOST.subprocess, "Popen"
+            ) as popen:
+                missing_responses = run_host([request])
+            with mock.patch.dict(
+                os.environ, {"YTDL_SHORTCUT": str(not_executable)}
+            ), mock.patch.object(HOST.subprocess, "Popen") as popen_not_executable:
+                not_executable_responses = run_host([request])
+            with mock.patch.dict(os.environ, {"YTDL_SHORTCUT": missing}):
+                with self.assertRaises(OSError) as raised:
+                    HOST._launch_download("audio", "https://example.com/track")
+
+        self.assertFalse(missing_responses[0]["ok"])
+        self.assertIn(
+            "Launcher script not found or not executable",
+            missing_responses[0]["error"],
+        )
+        popen.assert_not_called()
+        self.assertFalse(not_executable_responses[0]["ok"])
+        self.assertIn(
+            "Launcher script not found or not executable",
+            not_executable_responses[0]["error"],
+        )
+        popen_not_executable.assert_not_called()
+        self.assertIn("Launcher script not found or not executable", str(raised.exception))
+
+    def test_download_fails_cleanly_when_no_linux_terminal_found(self):
+        if not sys.platform.startswith("linux"):
+            self.skipTest("Linux terminal preflight only")
+        request = {
+            "action": "download",
+            "mode": "audio",
+            "url": "https://example.com/track",
+        }
+        with mock.patch.dict(os.environ, {}, clear=False), mock.patch.object(
+            HOST, "_detect_linux_terminal", return_value=None
+        ), mock.patch.object(HOST.subprocess, "Popen") as popen:
+            os.environ.pop("YTDL_SHORTCUT", None)
+            responses = run_host([request])
+
+        self.assertFalse(responses[0]["ok"])
+        self.assertIn("No supported terminal emulator found", responses[0]["error"])
+        popen.assert_not_called()
 
 
 if __name__ == "__main__":

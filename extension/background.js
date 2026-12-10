@@ -356,7 +356,7 @@ async function handleMenuClick(info, tab) {
     : Boolean((contextInfo && contextInfo.isPlaylist) || isYouTubePlaylistUrl(primaryUrl));
   const playlistUrl =
     (contextInfo && contextInfo.playlistUrl) ||
-    (playlistId && !playlistId.startsWith('RD')
+    (playlistId && !/^RD/i.test(playlistId)
       ? `https://www.youtube.com/playlist?list=${encodeURIComponent(playlistId)}`
       : primaryUrl);
   const topVideoUrl =
@@ -384,6 +384,10 @@ async function handleMenuClick(info, tab) {
         tabUrl,
       );
       if (shown) return;
+    }
+    if (playlistId && /^RD/i.test(playlistId)) {
+      await sendDownload(mode, topVideoUrl || primaryUrl, effectiveFallbacks, { playlist: false });
+      return;
     }
     await sendDownload(mode, playlistUrl || primaryUrl, effectiveFallbacks, { playlist: true });
     return;

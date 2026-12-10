@@ -442,6 +442,8 @@ function testContentCss() {
   assert.ok(css.includes(':hover'), 'hover state');
   assert.ok(css.includes(':focus-visible'), 'focus-visible ring');
   assert.ok(css.includes('data-launching'), 'launching confirmation state');
+  assert.ok(css.includes('[data-ytdl-error-toast]'), 'download error toast styling present');
+  assert.ok(css.includes('[data-ytdl-primary="true"]'), 'primary playlist action styling present');
   assert.ok(css.includes('500') && css.includes('14px'), '500 14px segment type');
   assert.ok(css.includes('0 16px'), '0 16px button padding');
   assert.ok(/gap:\s*7px/.test(css), '7px icon-label gap');
@@ -656,11 +658,11 @@ function createContentFixture(options = {}) {
     URL,
     sessionStorage,
     MutationObserver: class { observe() {} },
-    setTimeout: (fn) => { fn(); return 0; },
-    clearTimeout: () => {},
+    setTimeout: options.setTimeout || ((fn) => { fn(); return 0; }),
+    clearTimeout: options.clearTimeout || (() => {}),
     browser,
     chrome: undefined,
-    console,
+    console: options.console || console,
   };
   context.window.document = document;
   vm.createContext(context);
@@ -754,6 +756,90 @@ function testContentBehavior() {
   let kept = null;
   responder({ type: 'ytdl-get-context-url' }, {}, (r) => { kept = r; });
   assert.equal(kept.url, 'https://www.youtube.com/watch?v=preview999', 'left-button pointerdown preserves the right-click context URL');
+}
+
+function testRadioHoverContextDoesNotLeakAcrossGesturesOrNavigation() {
+  const fx = createContentFixture();
+  const responder = fx.messageListeners[0];
+  const query = () => {
+    let answered = null;
+    responder({ type: 'ytdl-get-context-url' }, {}, (r) => { answered = r; });
+    return answered;
+  };
+  const radioCard = fx.document.createElement('ytd-compact-radio-renderer');
+  const radioLink = fx.document.createElement('a');
+  radioLink.setAttribute('href', '/watch?v=radio1&list=RDg7wJ4LxeS04');
+  radioCard.appendChild(radioLink);
+  fx.document.body.appendChild(radioCard);
+  radioCard.dispatchEvent({ type: 'pointerover', target: radioCard, bubbles: true });
+
+  const empty = fx.document.createElement('div');
+  fx.document.body.appendChild(empty);
+  fx.setHitStackArr([empty]);
+  empty.dispatchEvent({ type: 'pointerdown', target: empty, bubbles: true, button: 2, clientX: 4, clientY: 5 });
+  empty.dispatchEvent({ type: 'contextmenu', target: empty, bubbles: true, clientX: 4, clientY: 5 });
+  assert.equal(query().url, null, 'right-clicking empty space after hovering a Mix card never returns the radio URL');
+
+  const player = fx.document.createElement('div');
+  player.id = 'movie_player';
+  fx.document.body.appendChild(player);
+  fx.setHitStackArr([player]);
+  player.dispatchEvent({ type: 'pointerdown', target: player, bubbles: true, button: 2, clientX: 8, clientY: 9 });
+  player.dispatchEvent({ type: 'contextmenu', target: player, bubbles: true, clientX: 8, clientY: 9 });
+  assert.equal(query().url, null, 'right-clicking the watch player after hovering a Mix card never returns the radio URL');
+
+  const playlistCard = fx.document.createElement('ytd-playlist-renderer');
+  const playlistLink = fx.document.createElement('a');
+  playlistLink.setAttribute('href', '/playlist?list=PLafter-navigation');
+  playlistCard.appendChild(playlistLink);
+  fx.document.body.appendChild(playlistCard);
+  playlistCard.dispatchEvent({ type: 'pointerover', target: playlistCard, bubbles: true });
+  const { inlinePreview } = makePreviewCard(fx, 'preview-after-navigation');
+  fx.document.dispatchEvent({ type: 'yt-navigate-finish', target: fx.document, bubbles: true });
+  fx.setHitStackArr([inlinePreview]);
+  inlinePreview.dispatchEvent({ type: 'contextmenu', target: inlinePreview, bubbles: true, clientX: 10, clientY: 11 });
+  const afterNavigation = query();
+  assert.equal(afterNavigation.isPlaylist, false, 'yt-navigate-finish clears the hovered playlist card');
+  assert.equal(afterNavigation.url, 'https://www.youtube.com/watch?v=preview-after-navigation');
+}
+
+async function testContentTriggerErrorToast() {
+  const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+  const logged = [];
+  const timers = [];
+  const fx = createContentFixture({
+    sendMessage: () => ({ ok: false, error: 'No terminal emulator found' }),
+    console: { ...console, error: (...args) => logged.push(args) },
+    setTimeout(fn, delay) {
+      const timer = { fn, delay, cleared: false };
+      timers.push(timer);
+      return timer;
+    },
+    clearTimeout(timer) {
+      if (timer) timer.cleared = true;
+    },
+  });
+  fx.document.querySelector('[data-ytdl-mode="audio"]').dispatchEvent({ type: 'click', bubbles: true });
+  await tick();
+  const toast = fx.document.querySelector('[data-ytdl-error-toast]');
+  assert.ok(toast, 'failed download response displays an in-page error toast');
+  assert.equal(toast.getAttribute('role'), 'alert', 'error toast is announced accessibly');
+  assert.equal(toast.getAttribute('aria-live'), 'assertive');
+  assert.ok(toast.textContent.includes('No terminal emulator found'), 'error toast includes the companion launch error');
+  assert.equal(logged.length, 1, 'launch error is also logged');
+  assert.deepEqual(logged[0], ['[Huginn Downloader]', 'No terminal emulator found']);
+
+  const autoDismiss = timers.find((timer) => timer.delay === 8000);
+  assert.ok(autoDismiss, 'error toast schedules automatic dismissal');
+  autoDismiss.fn();
+  assert.equal(fx.document.querySelector('[data-ytdl-error-toast]'), null, 'error toast auto-dismisses');
+
+  for (const response of [{ ok: true }, { ok: false, error: 'companion missing' }, undefined]) {
+    const successFx = createContentFixture({ sendMessage: () => response });
+    successFx.document.querySelector('[data-ytdl-mode="audio"]').dispatchEvent({ type: 'click', bubbles: true });
+    await tick();
+    assert.equal(successFx.document.querySelector('[data-ytdl-error-toast]'), null, `response ${String(response)} does not show an error toast`);
+  }
 }
 
 function testContentPillMountsOnce() {
@@ -1600,6 +1686,7 @@ function testContentPlaylistCardsAndWatchPrompt() {
     assert.equal(fx.sentMessages.length, 1);
     assert.equal(fx.sentMessages[0].mode, 'audio');
     assert.equal(fx.sentMessages[0].playlist, false);
+    assert.equal(fx.sentMessages[0].url, 'https://www.youtube.com/watch?v=vid2', 'single-video launch strips list and index parameters');
     assert.equal(fx.document.querySelector('[data-ytdl-playlist-dialog]'), null, 'dialog closes after single selection');
     assert.equal(fx.document.querySelector('[data-ytdl-panel-bar]'), null, 'side panel toolbar removed on close');
     assert.equal(fx.document.querySelectorAll('[data-ytdl-side-checkbox]').length, 0, 'side checkboxes removed on close');
@@ -1637,6 +1724,50 @@ function testContentPlaylistCardsAndWatchPrompt() {
     assert.equal(fx.sentMessages[1].playlistItems, '1-3,5');
     assert.equal(fx.document.querySelector('[data-ytdl-playlist-dialog]'), null, 'dialog closes after playlist launch');
     assert.equal(buttons[2].hidden, false, 'Cut button is restored after playlist launch');
+  }
+
+  // Mix handling strips single-video URLs and bounds "all shown" selections to visible tracks.
+  {
+    const makeRadioPanel = (fx, count) => {
+      const panel = fx.document.createElement('ytd-playlist-panel-renderer');
+      for (let idx = 1; idx <= count; idx += 1) {
+        const row = fx.document.createElement('ytd-playlist-panel-video-renderer');
+        const link = fx.document.createElement('a');
+        link.setAttribute('href', `/watch?v=radio${idx}&list=RDg7wJ4LxeS04&index=${idx}`);
+        row.appendChild(link);
+        panel.appendChild(row);
+      }
+      fx.document.body.appendChild(panel);
+      return panel;
+    };
+
+    const watchFx = createContentFixture({
+      href: 'https://www.youtube.com/watch?v=g7wJ4LxeS04&list=RDg7wJ4LxeS04&start_radio=1',
+    });
+    makeRadioPanel(watchFx, 3);
+    watchFx.document.querySelector('[data-ytdl-mode="audio"]').dispatchEvent({ type: 'click', bubbles: true });
+    const radioDialog = watchFx.document.querySelector('[data-ytdl-playlist-dialog="true"]');
+    assert.ok(radioDialog.querySelector('[data-ytdl-dialog-title="true"]').textContent.includes('YouTube Mix / Radio'));
+    assert.ok(radioDialog.querySelector('[data-ytdl-radio-warning="true"]').textContent.includes('hundreds of videos'));
+    const singleBtn = radioDialog.querySelector('[data-ytdl-scope="single"]');
+    assert.equal(singleBtn.getAttribute('data-ytdl-primary'), 'true', 'single video is the primary Mix action');
+    singleBtn.dispatchEvent({ type: 'click', target: singleBtn, bubbles: true });
+    assert.equal(watchFx.sentMessages.length, 1);
+    assert.equal(watchFx.sentMessages[0].url, 'https://www.youtube.com/watch?v=g7wJ4LxeS04');
+    assert.equal(watchFx.sentMessages[0].playlist, false);
+
+    const batchFx = createContentFixture({
+      href: 'https://www.youtube.com/watch?v=g7wJ4LxeS04&list=RDg7wJ4LxeS04&start_radio=1',
+    });
+    const radioPanel = makeRadioPanel(batchFx, 3);
+    batchFx.document.querySelector('[data-ytdl-mode="audio"]').dispatchEvent({ type: 'click', bubbles: true });
+    const panelDownload = radioPanel.querySelector('[data-ytdl-panel-download="true"]');
+    assert.equal(panelDownload.textContent, 'Download 3 shown (audio)', 'Mix button label describes only the visible tracks');
+    assert.equal(batchFx.document.querySelector('[data-ytdl-playlist-items="true"]').value, '');
+    panelDownload.dispatchEvent({ type: 'click', target: panelDownload, bubbles: true });
+    assert.equal(batchFx.sentMessages.length, 1);
+    assert.equal(batchFx.sentMessages[0].playlist, true);
+    assert.equal(batchFx.sentMessages[0].playlistItems, '1-3', 'Mix all-shown selection sends explicit bounded item range');
   }
 
   // Hover preview over playlist card preserves underlying playlist URL + topVideoUrl and supports choice modal.
@@ -1721,7 +1852,7 @@ function testContentPlaylistCardsAndWatchPrompt() {
       mode: 'audio',
       url: 'https://www.youtube.com/playlist?list=PLabc',
       playlistUrl: 'https://www.youtube.com/playlist?list=PLabc',
-      topVideoUrl: 'https://www.youtube.com/watch?v=topA',
+      topVideoUrl: 'https://www.youtube.com/watch?v=topA&list=PLabc&index=1&start_radio=1',
       playlistId: 'PLabc',
     }, {}, (r) => { modalReply = r; });
     assert.equal(modalReply && modalReply.shown, true);
@@ -1738,7 +1869,7 @@ function testContentPlaylistCardsAndWatchPrompt() {
       mode: 'video',
       url: 'https://www.youtube.com/playlist?list=PLabc',
       playlistUrl: 'https://www.youtube.com/playlist?list=PLabc',
-      topVideoUrl: 'https://www.youtube.com/watch?v=topA',
+      topVideoUrl: 'https://www.youtube.com/watch?v=topA&list=PLabc&index=1&start_radio=1',
       playlistId: 'PLabc',
     }, {}, () => {});
     const modal2 = fx.document.querySelector('[data-ytdl-context-modal="true"]');
@@ -1747,7 +1878,7 @@ function testContentPlaylistCardsAndWatchPrompt() {
     assert.equal(fx.sentMessages.length, 2);
     assert.equal(fx.sentMessages[1].mode, 'video');
     assert.equal(fx.sentMessages[1].playlist, false);
-    assert.equal(fx.sentMessages[1].url, 'https://www.youtube.com/watch?v=topA');
+    assert.equal(fx.sentMessages[1].url, 'https://www.youtube.com/watch?v=topA', 'normal playlist top action strips playlist parameters too');
 
     responder({
       type: 'ytdl-prompt-playlist-choice',
@@ -1762,6 +1893,36 @@ function testContentPlaylistCardsAndWatchPrompt() {
     selectBtn.dispatchEvent({ type: 'click', target: selectBtn, bubbles: true });
     assert.equal(fx.document.querySelector('[data-ytdl-context-modal]'), null, 'choice modal closes on graphical select');
     assert.ok(fx.document.querySelector('[data-ytdl-playlist-dialog="true"]'), 'graphical playlist dialog opens cleanly');
+  }
+
+  // Mix context modal prioritizes a clean single-video launch over the full radio queue.
+  {
+    const radioFx = createContentFixture();
+    const responder = radioFx.messageListeners[0];
+    responder({
+      type: 'ytdl-prompt-playlist-choice',
+      mode: 'audio',
+      url: 'https://www.youtube.com/watch?v=g7wJ4LxeS04&list=RDg7wJ4LxeS04',
+      playlistUrl: 'https://www.youtube.com/watch?v=g7wJ4LxeS04&list=RDg7wJ4LxeS04',
+      topVideoUrl: 'https://www.youtube.com/watch?v=g7wJ4LxeS04&list=RDg7wJ4LxeS04&index=1&start_radio=1',
+      playlistId: 'RDg7wJ4LxeS04',
+    }, {}, () => {});
+    const modal = radioFx.document.querySelector('[data-ytdl-context-modal="true"]');
+    assert.equal(modal.querySelector('[data-ytdl-context-title="true"]').textContent, 'YouTube Mix / Radio detected (audio)');
+    assert.ok(modal.querySelector('[data-ytdl-context-desc="true"]').textContent.includes('auto-generated radio queue'));
+    const actions = modal.querySelector('[data-ytdl-context-actions="true"]');
+    assert.deepEqual(
+      actions.children.map((button) => button.getAttribute('data-ytdl-context-action')),
+      ['top', 'select', 'all', 'cancel'],
+      'Mix modal puts this video first, selection second, and entire Mix third',
+    );
+    const topBtn = actions.querySelector('[data-ytdl-context-action="top"]');
+    assert.equal(topBtn.getAttribute('data-ytdl-primary'), 'true');
+    assert.equal(actions.querySelector('[data-ytdl-context-action="all"]').textContent, 'Download entire Mix (auto-generated radio)');
+    topBtn.dispatchEvent({ type: 'click', target: topBtn, bubbles: true });
+    assert.equal(radioFx.sentMessages.length, 1);
+    assert.equal(radioFx.sentMessages[0].playlist, false);
+    assert.equal(radioFx.sentMessages[0].url, 'https://www.youtube.com/watch?v=g7wJ4LxeS04');
   }
 
   // Channel view: Audio & Video pill (no Cut), card checkboxes with titles, and hover gesture preservation.
@@ -2074,6 +2235,28 @@ async function testBackgroundPlaylistContextPromptAndCutGuard() {
   assert.equal(calls.nativeMessages[1].msg.fallbacks.length, 0);
 }
 
+async function testBackgroundRadioMixPromptFallbackIsSingleVideo() {
+  const { handlers, calls, setTabMessageResponse } = runBackgroundFixture();
+  const topVideoUrl = 'https://www.youtube.com/watch?v=g7wJ4LxeS04&list=RDg7wJ4LxeS04&start_radio=1';
+  setTabMessageResponse({
+    url: topVideoUrl,
+    isPlaylist: true,
+    playlistId: 'RDg7wJ4LxeS04',
+    playlistUrl: topVideoUrl,
+    topVideoUrl,
+    shown: false,
+  });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await handlers.clicked(
+    { menuItemId: 'ytdl-audio', pageUrl: topVideoUrl },
+    { id: 21, url: topVideoUrl },
+  );
+  assert.equal(calls.sentTabMessages[1].msg.type, 'ytdl-prompt-playlist-choice', 'radio context attempts to show the choice modal');
+  assert.equal(calls.nativeMessages.length, 1, 'failed modal display falls back to one safe download');
+  assert.equal(calls.nativeMessages[0].msg.url, topVideoUrl, 'radio fallback targets the current video, not the Mix playlist');
+  assert.equal(calls.nativeMessages[0].msg.playlist, false, 'radio fallback cannot paginate the Mix');
+}
+
 async function testChromiumBuildAndBackground() {
   const buildSh = readFile('scripts/build-chromium.sh');
   assertAsciiNoEmoji('scripts/build-chromium.sh', buildSh);
@@ -2383,9 +2566,12 @@ async function main() {
   await testBackgroundSrcAndFrameFallbacks();
   await testBackgroundPlaylistMessageRelay();
   await testBackgroundPlaylistContextPromptAndCutGuard();
+  await testBackgroundRadioMixPromptFallbackIsSingleVideo();
   testContentCss();
   testContentStatic();
   testContentBehavior();
+  testRadioHoverContextDoesNotLeakAcrossGesturesOrNavigation();
+  await testContentTriggerErrorToast();
   testContentPlaylistCardsAndWatchPrompt();
   await testContentGestureState();
   testContentPillMountsOnce();

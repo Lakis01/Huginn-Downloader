@@ -196,6 +196,10 @@
     return null;
   }
 
+  function isRadioPlaylistId(listId) {
+    return typeof listId === 'string' && /^RD/i.test(listId);
+  }
+
   function formatPlaylistItemsSpec(indices) {
     const unique = Array.from(
       new Set(indices.filter((n) => Number.isInteger(n) && n >= 1)),
@@ -462,6 +466,7 @@
     }
     closePlaylistPrompt();
 
+    const isRadioMix = isRadioPlaylistId(currentPlaylistId());
     const metadata = queryVisibleFirst('ytd-watch-metadata');
     const topRow = metadata && metadata.querySelector('#top-row');
     const panelItems = collectPlaylistPanelItems();
@@ -501,7 +506,9 @@
     header.setAttribute('data-ytdl-dialog-header', 'true');
     const heading = document.createElement('span');
     heading.setAttribute('data-ytdl-dialog-title', 'true');
-    if (isChannelRoute()) {
+    if (isRadioMix) {
+      heading.textContent = `YouTube Mix / Radio (${mode}): download this video or selected mix items?`;
+    } else if (isChannelRoute()) {
       heading.textContent = `Download channel ${mode}: select videos`;
     } else if (isPlaylistRoute()) {
       heading.textContent = `Download playlist ${mode}: select items`;
@@ -520,6 +527,13 @@
     header.appendChild(closeBtn);
     dialog.appendChild(header);
 
+    if (isRadioMix) {
+      const radioWarning = document.createElement('p');
+      radioWarning.setAttribute('data-ytdl-radio-warning', 'true');
+      radioWarning.textContent = 'Mixes are auto-generated and can contain hundreds of videos. Selecting shown items keeps the download to this visible radio queue.';
+      dialog.appendChild(radioWarning);
+    }
+
     if (panelItems.length === 0 && (isChannelRoute() || isPlaylistRoute())) {
       const waitNote = document.createElement('p');
       waitNote.setAttribute('data-ytdl-wait-note', 'true');
@@ -535,6 +549,7 @@
     const singleBtn = document.createElement('button');
     singleBtn.setAttribute('type', 'button');
     singleBtn.setAttribute('data-ytdl-scope', 'single');
+    if (isRadioMix) singleBtn.setAttribute('data-ytdl-primary', 'true');
     singleBtn.textContent = 'This video only';
 
     const playlistBtn = document.createElement('button');
@@ -646,7 +661,9 @@
           labelText = `Download playlist (${modeLabel})`;
         }
       } else if (checkedCount === totalCount) {
-        labelText = `Download all ${totalCount} (${modeLabel})`;
+        labelText = isRadioMix
+          ? `Download ${totalCount} shown (${modeLabel})`
+          : `Download all ${totalCount} (${modeLabel})`;
       } else if (checkedCount > 0) {
         labelText = `Download ${checkedCount} selected (${modeLabel})`;
       } else {
@@ -728,9 +745,17 @@
         return;
       }
       markLaunching(triggerButton);
+      const selectedPlaylistItems =
+        parsed.normalized ||
+        (isRadioMix &&
+        !itemsInput.value.trim() &&
+        allIndices.length > 0 &&
+        getCheckedCount() === allIndices.length
+          ? formatPlaylistItemsSpec(allIndices)
+          : undefined);
       triggerDownload(mode, {
         playlist: true,
-        playlistItems: parsed.normalized || undefined,
+        playlistItems: selectedPlaylistItems,
       });
       closePlaylistPrompt();
     };
@@ -917,7 +942,7 @@
 
     singleBtn.addEventListener('click', () => {
       markLaunching(triggerButton);
-      triggerDownload(mode, { playlist: false });
+      dispatchOrPromptAdvancedDownload(mode, stripPlaylistParams(pageLocation().href), { playlist: false });
       closePlaylistPrompt();
     });
 
@@ -1098,6 +1123,7 @@
 
   function syncControls() {
     const currentHref = pageLocation().href;
+    if (lastSyncedUrl && lastSyncedUrl !== currentHref) lastHoveredCard = null;
     if (activePromptUrl && activePromptUrl !== currentHref) {
       closePlaylistPrompt();
     }
@@ -1279,7 +1305,7 @@
     }
 
     if (watchWithListUrl && watchListId) {
-      const isMix = watchListId.startsWith('RD');
+      const isMix = isRadioPlaylistId(watchListId);
       const canonicalPlaylistUrl = isMix
         ? watchWithListUrl
         : `${origin || 'https://www.youtube.com'}/playlist?list=${encodeURIComponent(watchListId)}`;
@@ -1366,7 +1392,8 @@
     if (
       lastHoveredCard &&
       lastHoveredCard.parentNode &&
-      (cards.length === 0 || cards.some(isPreviewCard))
+      !isHiddenRenderer(lastHoveredCard) &&
+      cards.some(isPreviewCard)
     ) {
       addCard(lastHoveredCard);
     }
@@ -1501,9 +1528,48 @@
     }
     try {
       const result = api.runtime.sendMessage(message);
-      if (result && typeof result.catch === 'function') result.catch(() => {});
+      Promise.resolve(result).then((resp) => {
+        if (resp && resp.ok === false && resp.error !== 'companion missing') {
+          console.error('[Huginn Downloader]', resp.error);
+          showDownloadErrorToast(resp.error);
+        }
+      }, () => {});
     } catch (_error) {
       // Background may be unreachable.
+    }
+  }
+
+  function showDownloadErrorToast(error) {
+    const host = document.body || document.documentElement;
+    if (!host) return;
+    for (const existing of document.querySelectorAll('[data-ytdl-error-toast]')) {
+      existing.remove();
+    }
+
+    const message = typeof error === 'string' && error.trim()
+      ? error.trim()
+      : 'Download could not be started.';
+    const toast = document.createElement('div');
+    toast.setAttribute('data-ytdl-error-toast', 'true');
+    toast.setAttribute('role', 'alert');
+    toast.setAttribute('aria-live', 'assertive');
+    const text = document.createElement('span');
+    text.textContent = message;
+    const closeBtn = document.createElement('button');
+    closeBtn.setAttribute('type', 'button');
+    closeBtn.setAttribute('aria-label', 'Dismiss download error');
+    closeBtn.textContent = 'Dismiss';
+    let timer = null;
+    const dismiss = () => {
+      if (timer !== null && typeof clearTimeout === 'function') clearTimeout(timer);
+      toast.remove();
+    };
+    closeBtn.addEventListener('click', dismiss);
+    toast.appendChild(text);
+    toast.appendChild(closeBtn);
+    host.appendChild(toast);
+    if (typeof setTimeout === 'function') {
+      timer = setTimeout(dismiss, 8000);
     }
   }
 
@@ -2061,7 +2127,7 @@
   function resolveGraphicalSelectUrl(message) {
     const playlistId = message && message.playlistId ? String(message.playlistId).trim() : '';
     const playlistUrl = message && message.playlistUrl ? String(message.playlistUrl).trim() : '';
-    if (playlistId && !playlistId.startsWith('RD')) {
+    if (playlistId && !isRadioPlaylistId(playlistId)) {
       if (playlistUrl) {
         try {
           const parsed = new URL(playlistUrl, pageLocation().href);
@@ -2100,6 +2166,7 @@
     const playlistUrl = (message && (message.playlistUrl || message.url)) || pageLocation().href;
     const topVideoUrl = (message && message.topVideoUrl) || null;
     const playlistId = (message && message.playlistId) || null;
+    const isRadioMix = isRadioPlaylistId(playlistId);
 
     const modal = document.createElement('div');
     modal.setAttribute('data-ytdl-context-modal', 'true');
@@ -2112,13 +2179,17 @@
 
     const title = document.createElement('h2');
     title.setAttribute('data-ytdl-context-title', 'true');
-    title.textContent = `Playlist detected (${mode})`;
+    title.textContent = isRadioMix
+      ? `YouTube Mix / Radio detected (${mode})`
+      : `Playlist detected (${mode})`;
 
     const subtitle = document.createElement('p');
     subtitle.setAttribute('data-ytdl-context-desc', 'true');
-    subtitle.textContent = playlistId
-      ? `Playlist ${playlistId}: choose whether to download the entire playlist, only the top song, or select items graphically.`
-      : 'Choose whether to download the entire playlist, only the top song, or select items graphically.';
+    subtitle.textContent = isRadioMix
+      ? `Mix ${playlistId} is an auto-generated radio queue and can contain 100+ videos. Choose this video, selected items, or the entire Mix.`
+      : playlistId
+        ? `Playlist ${playlistId}: choose whether to download the entire playlist, only the top song, or select items graphically.`
+        : 'Choose whether to download the entire playlist, only the top song, or select items graphically.';
 
     const actions = document.createElement('div');
     actions.setAttribute('data-ytdl-context-actions', 'true');
@@ -2126,7 +2197,10 @@
     const allBtn = document.createElement('button');
     allBtn.setAttribute('type', 'button');
     allBtn.setAttribute('data-ytdl-context-action', 'all');
-    allBtn.textContent = 'Download entire playlist';
+    if (isRadioMix) allBtn.setAttribute('data-ytdl-radio-secondary', 'true');
+    allBtn.textContent = isRadioMix
+      ? 'Download entire Mix (auto-generated radio)'
+      : 'Download entire playlist';
     allBtn.addEventListener('click', () => {
       closeContextModal();
       dispatchOrPromptAdvancedDownload(mode, playlistUrl, { playlist: true });
@@ -2135,11 +2209,12 @@
     const topBtn = document.createElement('button');
     topBtn.setAttribute('type', 'button');
     topBtn.setAttribute('data-ytdl-context-action', 'top');
-    topBtn.textContent = 'Download top song only';
+    if (isRadioMix) topBtn.setAttribute('data-ytdl-primary', 'true');
+    topBtn.textContent = isRadioMix ? 'Download this video only' : 'Download top song only';
     topBtn.addEventListener('click', () => {
       closeContextModal();
       if (topVideoUrl && extractWatchVideoId(topVideoUrl)) {
-        dispatchOrPromptAdvancedDownload(mode, topVideoUrl, { playlist: false });
+        dispatchOrPromptAdvancedDownload(mode, stripPlaylistParams(topVideoUrl), { playlist: false });
       } else {
         dispatchOrPromptAdvancedDownload(mode, playlistUrl, { playlist: true, playlistItems: '1' });
       }
@@ -2148,6 +2223,7 @@
     const selectBtn = document.createElement('button');
     selectBtn.setAttribute('type', 'button');
     selectBtn.setAttribute('data-ytdl-context-action', 'select');
+    if (isRadioMix) selectBtn.setAttribute('data-ytdl-radio-secondary', 'true');
     selectBtn.textContent = 'Select items graphically';
     selectBtn.addEventListener('click', () => {
       closeContextModal();
@@ -2178,9 +2254,15 @@
     cancelBtn.textContent = 'Cancel';
     cancelBtn.addEventListener('click', closeContextModal);
 
-    actions.appendChild(allBtn);
-    actions.appendChild(topBtn);
-    actions.appendChild(selectBtn);
+    if (isRadioMix) {
+      actions.appendChild(topBtn);
+      actions.appendChild(selectBtn);
+      actions.appendChild(allBtn);
+    } else {
+      actions.appendChild(allBtn);
+      actions.appendChild(topBtn);
+      actions.appendChild(selectBtn);
+    }
     actions.appendChild(cancelBtn);
 
     card.appendChild(title);
@@ -2234,6 +2316,11 @@
     if (card && !isPreviewCard(card)) {
       lastHoveredCard = card;
     }
+  }
+
+  function handleNavigation() {
+    lastHoveredCard = null;
+    syncControls();
   }
 
   function handlePointerDown(event) {
@@ -2361,8 +2448,8 @@
     removeGroups(false);
     syncExtensionState();
     syncControls();
-    document.addEventListener('yt-navigate-finish', syncControls);
-    document.addEventListener('yt-page-data-updated', syncControls);
+    document.addEventListener('yt-navigate-finish', handleNavigation);
+    document.addEventListener('yt-page-data-updated', handleNavigation);
     document.addEventListener('pointerover', handlePointerOver, true);
     document.addEventListener('mouseover', handlePointerOver, true);
     document.addEventListener('pointerdown', handlePointerDown, true);
